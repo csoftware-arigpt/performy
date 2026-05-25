@@ -1,0 +1,14 @@
+[Unit]
+Description=Performy power-source performance daemon
+Documentation=man:cpupower(1)
+After=multi-user.target power-profiles-daemon.service
+Wants=power-profiles-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/performy-daemon --config /etc/performy.conf
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

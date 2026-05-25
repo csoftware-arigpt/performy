@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""Power-source daemon for GNOME power profiles and cpupower."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Optional
+
+
+EXTERNAL_POWER_TYPES = {
+    "ac",
+    "mains",
+    "usb",
+    "usb_c",
+    "usb-c",
+    "usb_pd",
+    "usb-pd",
+    "wireless",
+}
+
+
+@dataclass(frozen=True)
+class CpuLimits:
+    min_khz: Optional[int]
+    max_khz: Optional[int]
+
+
+@dataclass(frozen=True)
+class CpuSample:
+    idle: int
+    total: int
+    cores: tuple[tuple[int, int], ...] = ()
+
+
+@dataclass
+class AdaptiveBatteryState:
+    previous_cpu: Optional[CpuSample] = None
+    current_min_khz: Optional[int] = None
+    current_max_khz: Optional[int] = None
+    high_samples: int = 0
+    low_samples: int = 0
+    last_limit_change: float = 0.0
+
+
+@dataclass(frozen=True)
+class Config:
+    poll_interval_seconds: float = 5.0
+    battery_min_freq: str = "650MHz"
+    battery_max_freq: str = "700MHz"
+    battery_idle_min_freq: str = "300MHz"
+    battery_adaptive: bool = True
+    battery_boost_max_freq: str = "average"
+    battery_boost_step_freq: str = "average"
+    battery_boost_up_load: float = 60.0
+    battery_boost_down_load: float = 35.0
+    battery_idle_load: float = 15.0
+    battery_boost_up_samples: int = 1
+    battery_boost_down_samples: int = 3
+    battery_boost_down_hold_seconds: float = 20.0
+    battery_governor: str = "powersave"
+    ac_min_freq: str = "auto-min"
+    ac_max_freq: str = "auto-max"
+    ac_governor: str = "performance"
+    gnome_battery_profile: str = "power-saver"
+    gnome_ac_profile: str = "performance"
+    cpupower: str = "cpupower"
+    powerprofilesctl: str = "powerprofilesctl"
+    cpu_list: str = "all"
+    frequency_limit_backend: str = "auto"
+    enable_cpupower: bool = True
+    enable_gnome: bool = True
+    gnome_settle_seconds: float = 1.0
+
+
+CONFIG_KEYS = {
+    "POLL_INTERVAL_SECONDS": "poll_interval_seconds",
+    "BATTERY_MIN_FREQ": "battery_min_freq",
+    "BATTERY_MAX_FREQ": "battery_max_freq",
+    "BATTERY_IDLE_MIN_FREQ": "battery_idle_min_freq",
+    "BATTERY_ADAPTIVE": "battery_adaptive",
+    "BATTERY_BOOST_MAX_FREQ": "battery_boost_max_freq",
+    "BATTERY_BOOST_STEP_FREQ": "battery_boost_step_freq",
+    "BATTERY_BOOST_UP_LOAD": "battery_boost_up_load",
+    "BATTERY_BOOST_DOWN_LOAD": "battery_boost_down_load",
+    "BATTERY_IDLE_LOAD": "battery_idle_load",
+    "BATTERY_BOOST_UP_SAMPLES": "battery_boost_up_samples",
+    "BATTERY_BOOST_DOWN_SAMPLES": "battery_boost_down_samples",
+    "BATTERY_BOOST_DOWN_HOLD_SECONDS": "battery_boost_down_hold_seconds",
+    "BATTERY_GOVERNOR": "battery_governor",
+    "AC_MIN_FREQ": "ac_min_freq",
+    "AC_MAX_FREQ": "ac_max_freq",
+    "AC_GOVERNOR": "ac_governor",
+    "GNOME_BATTERY_PROFILE": "gnome_battery_profile",
+    "GNOME_AC_PROFILE": "gnome_ac_profile",
+    "CPUPOWER": "cpupower",
+    "POWERPROFILESCTL": "powerprofilesctl",
+    "CPU_LIST": "cpu_list",
+    "FREQUENCY_LIMIT_BACKEND": "frequency_limit_backend",
+    "ENABLE_CPUPOWER": "enable_cpupower",
+    "ENABLE_GNOME": "enable_gnome",
+    "GNOME_SETTLE_SECONDS": "gnome_settle_seconds",
+}
+
+BOOL_FIELDS = {"enable_cpupower", "enable_gnome", "battery_adaptive"}
+FLOAT_FIELDS = {
+    "poll_interval_seconds",
+    "gnome_settle_seconds",
+    "battery_boost_up_load",
+    "battery_boost_down_load",
+    "battery_idle_load",
+    "battery_boost_down_hold_seconds",
+}
+INT_FIELDS = {"battery_boost_up_samples", "battery_boost_down_samples"}
+
+
+def read_text(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def parse_bool(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"invalid boolean value: {value!r}")
+
+
+def strip_inline_comment(line: str) -> str:
+    return line.split("#", 1)[0].strip()
+
+
+def load_config(path: Path) -> Config:
+    values = Config().__dict__.copy()
+    if not path.exists():
+        return Config()
+
+    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = strip_inline_comment(raw_line)
+        if not line:
+            continue
+        if "=" not in line:
+            raise ValueError(f"{path}:{line_number}: expected KEY=VALUE")
+
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        field_name = CONFIG_KEYS.get(key)
+        if field_name is None:
+            raise ValueError(f"{path}:{line_number}: unknown config key {key!r}")
+
+        if field_name in BOOL_FIELDS:
+            values[field_name] = parse_bool(value)
+        elif field_name in FLOAT_FIELDS:
+            values[field_name] = float(value)
+            if field_name == "poll_interval_seconds" and values[field_name] <= 0:
+                raise ValueError("POLL_INTERVAL_SECONDS must be greater than zero")
+            if field_name == "gnome_settle_seconds" and values[field_name] < 0:
+                raise ValueError("GNOME_SETTLE_SECONDS must be zero or greater")
+            if field_name.endswith("_load") and not 0 <= values[field_name] <= 100:
+                raise ValueError(f"{key} must be between 0 and 100")
+            if field_name == "battery_boost_down_hold_seconds" and values[field_name] < 0:
+                raise ValueError("BATTERY_BOOST_DOWN_HOLD_SECONDS must be zero or greater")
+        elif field_name in INT_FIELDS:
+            values[field_name] = int(value)
+            if values[field_name] <= 0:
+                raise ValueError(f"{key} must be greater than zero")
+        else:
+            if field_name == "frequency_limit_backend" and value not in {"auto", "cpupower", "sysfs"}:
+                raise ValueError("FREQUENCY_LIMIT_BACKEND must be auto, cpupower, or sysfs")
+            values[field_name] = value
+
+    return Config(**values)
+
+
+def is_online(value: Optional[str]) -> bool:
+    return value is not None and value.strip() == "1"
+
+
+def detect_ac_online(power_supply_root: Path) -> Optional[bool]:
+    """Return True for charger online, False for battery, None when unknown."""
+
+    try:
+        supplies = sorted(path for path in power_supply_root.iterdir() if path.is_dir())
+    except OSError:
+        return None
+
+    external_seen = False
+    for supply in supplies:
+        supply_type = (read_text(supply / "type") or "").lower()
+        has_online = (supply / "online").exists()
+        is_external = (
+            supply_type in EXTERNAL_POWER_TYPES
+            or (has_online and supply_type != "battery" and not supply.name.upper().startswith("BAT"))
+        )
+        if not is_external:
+            continue
+
+        external_seen = True
+        if is_online(read_text(supply / "online")):
+            return True
+
+    if external_seen:
+        return False
+
+    for supply in supplies:
+        supply_type = (read_text(supply / "type") or "").lower()
+        is_battery = supply_type == "battery" or supply.name.upper().startswith("BAT")
+        if not is_battery:
+            continue
+
+        status = (read_text(supply / "status") or "").lower()
+        if status == "discharging":
+            return False
+        if status in {"charging", "full", "not charging"}:
+            return True
+
+    return None
+
+
+def read_int(path: Path) -> Optional[int]:
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def read_cpu_limits(cpufreq_root: Path) -> CpuLimits:
+    mins = []
+    maxes = []
+
+    try:
+        policies = sorted(path for path in cpufreq_root.glob("policy*") if path.is_dir())
+    except OSError:
+        policies = []
+
+    for policy in policies:
+        min_khz = read_int(policy / "cpuinfo_min_freq")
+        max_khz = read_int(policy / "cpuinfo_max_freq")
+        if min_khz is not None:
+            mins.append(min_khz)
+        if max_khz is not None:
+            maxes.append(max_khz)
+
+    return CpuLimits(min(mins) if mins else None, max(maxes) if maxes else None)
+
+
+def resolve_frequency(value: str, limits: CpuLimits, auto_default: str) -> Optional[str]:
+    token = value.strip().lower()
+    if token in {"", "none", "keep", "off"}:
+        return None
+
+    if token == "auto":
+        token = auto_default
+
+    if token == "auto-min":
+        return f"{limits.min_khz}kHz" if limits.min_khz is not None else None
+    if token in {"auto-mid", "mid", "middle", "average", "avg"}:
+        if limits.min_khz is None or limits.max_khz is None:
+            return None
+        return f"{(limits.min_khz + limits.max_khz) // 2}kHz"
+    if token == "auto-max":
+        return f"{limits.max_khz}kHz" if limits.max_khz is not None else None
+
+    return value
+
+
+def parse_frequency_khz(value: str, limits: CpuLimits, auto_default: str) -> Optional[int]:
+    token = value.strip().lower()
+    if token in {"", "none", "keep", "off"}:
+        return None
+
+    if token.endswith("%"):
+        if limits.max_khz is None:
+            return None
+        percent = float(token[:-1])
+        if percent <= 0:
+            raise ValueError(f"frequency percentage must be greater than zero: {value!r}")
+        return int(limits.max_khz * percent / 100)
+
+    resolved = resolve_frequency(value, limits, auto_default)
+    if resolved is None:
+        return None
+
+    lowered = resolved.strip().lower()
+    multipliers = {
+        "khz": 1,
+        "mhz": 1000,
+        "ghz": 1000 * 1000,
+    }
+
+    for suffix, multiplier in multipliers.items():
+        if lowered.endswith(suffix):
+            number = lowered[: -len(suffix)]
+            return int(float(number) * multiplier)
+
+    return int(float(lowered))
+
+
+def clamp_frequency_khz(value: Optional[int], limits: CpuLimits) -> Optional[int]:
+    if value is None:
+        return None
+
+    result = value
+    if limits.min_khz is not None and result < limits.min_khz:
+        logging.warning(
+            "configured frequency %skHz is below hardware minimum %skHz; using hardware minimum",
+            result,
+            limits.min_khz,
+        )
+        result = limits.min_khz
+    if limits.max_khz is not None and result > limits.max_khz:
+        logging.warning(
+            "configured frequency %skHz is above hardware maximum %skHz; using hardware maximum",
+            result,
+            limits.max_khz,
+        )
+        result = limits.max_khz
+    return result
+
+
+def normalize_frequency_pair(
+    min_khz: Optional[int],
+    max_khz: Optional[int],
+) -> tuple[Optional[int], Optional[int]]:
+    if min_khz is not None and max_khz is not None and min_khz > max_khz:
+        logging.warning(
+            "configured minimum %skHz is above configured maximum %skHz; raising maximum to minimum",
+            min_khz,
+            max_khz,
+        )
+        return min_khz, min_khz
+    return min_khz, max_khz
+
+
+def resolve_frequency_khz(value: str, limits: CpuLimits, auto_default: str) -> Optional[int]:
+    return clamp_frequency_khz(parse_frequency_khz(value, limits, auto_default), limits)
+
+
+def format_khz(value: int) -> str:
+    return f"{value}kHz"
+
+
+def read_cpu_sample(proc_stat_path: Path) -> Optional[CpuSample]:
+    text = read_text(proc_stat_path)
+    if not text:
+        return None
+
+    aggregate: Optional[tuple[int, int]] = None
+    cores: list[tuple[int, int]] = []
+
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or not parts[0].startswith("cpu"):
+            continue
+
+        try:
+            values = [int(part) for part in parts[1:]]
+        except ValueError:
+            continue
+
+        if len(values) < 4:
+            continue
+
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        total = sum(values)
+
+        if parts[0] == "cpu":
+            aggregate = (idle, total)
+        elif parts[0][3:].isdigit():
+            cores.append((idle, total))
+
+    if aggregate is None:
+        return None
+
+    idle, total = aggregate
+    return CpuSample(idle=idle, total=total, cores=tuple(cores))
+
+
+def counter_load_percent(previous: tuple[int, int], current: tuple[int, int]) -> Optional[float]:
+    previous_idle, previous_total = previous
+    current_idle, current_total = current
+    total_delta = current_total - previous_total
+    idle_delta = current_idle - previous_idle
+    if total_delta <= 0:
+        return None
+    busy_delta = max(total_delta - idle_delta, 0)
+    return busy_delta * 100 / total_delta
+
+
+def cpu_load_percent(previous: CpuSample, current: CpuSample) -> Optional[float]:
+    """Return the hottest CPU load, so one busy core can trigger battery boost."""
+
+    total_delta = current.total - previous.total
+    idle_delta = current.idle - previous.idle
+    if total_delta <= 0:
+        return None
+    busy_delta = max(total_delta - idle_delta, 0)
+    loads = [busy_delta * 100 / total_delta]
+
+    if previous.cores and len(previous.cores) == len(current.cores):
+        for previous_core, current_core in zip(previous.cores, current.cores):
+            core_load = counter_load_percent(previous_core, current_core)
+            if core_load is not None:
+                loads.append(core_load)
+
+    return max(loads)
+
+
+def resolve_adaptive_limit_khz(value: str, limits: CpuLimits, auto_default: str) -> Optional[int]:
+    return resolve_frequency_khz(value, limits, auto_default)
+
+
+class CommandRunner:
+    def __init__(self, dry_run: bool = False) -> None:
+        self.dry_run = dry_run
+
+    def run(self, argv: Iterable[str]) -> bool:
+        command = [part for part in argv if part != ""]
+        rendered = shlex.join(command)
+
+        if self.dry_run:
+            logging.info("dry-run: %s", rendered)
+            return True
+
+        logging.info("running: %s", rendered)
+        try:
+            completed = subprocess.run(
+                command,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            logging.error("command not found: %s", command[0])
+            return False
+        except OSError as exc:
+            logging.error("failed to run %s: %s", command[0], exc)
+            return False
+
+        if completed.returncode == 0:
+            return True
+
+        details = (completed.stderr or completed.stdout or "").strip()
+        if details:
+            logging.error("command failed (%s): %s", completed.returncode, details)
+        else:
+            logging.error("command failed (%s): %s", completed.returncode, rendered)
+        return False
+
+
+def cpupower_prefix(config: Config) -> list[str]:
+    command = [config.cpupower]
+    if config.cpu_list.strip():
+        command.extend(["-c", config.cpu_list.strip()])
+    command.append("frequency-set")
+    return command
+
+
+def run_powerprofilesctl(config: Config, runner: CommandRunner, profile: str) -> bool:
+    if not config.enable_gnome:
+        logging.info("GNOME power profile is disabled in config")
+        return True
+    return runner.run([config.powerprofilesctl, "set", profile])
+
+
+def run_cpupower_governor(config: Config, runner: CommandRunner, governor: str) -> bool:
+    if not config.enable_cpupower:
+        logging.info("cpupower is disabled in config")
+        return True
+    return runner.run([*cpupower_prefix(config), "-g", governor])
+
+
+def run_cpupower_limits(
+    config: Config,
+    runner: CommandRunner,
+    min_freq: Optional[str],
+    max_freq: Optional[str],
+    cpufreq_root: Optional[Path] = None,
+) -> bool:
+    if not config.enable_cpupower:
+        logging.info("cpupower is disabled in config")
+        return True
+
+    if config.frequency_limit_backend == "sysfs":
+        return write_sysfs_limits(runner, cpufreq_root, min_freq, max_freq)
+
+    args = cpupower_prefix(config)
+    if min_freq:
+        args.extend(["-d", min_freq])
+    if max_freq:
+        args.extend(["-u", max_freq])
+
+    if args == cpupower_prefix(config):
+        logging.warning("no cpupower frequency limits resolved; skipping frequency limit update")
+        return True
+
+    ok = runner.run(args)
+    if ok or config.frequency_limit_backend != "auto":
+        return ok
+
+    logging.warning("cpupower frequency limits failed; falling back to sysfs policy writes")
+    return write_sysfs_limits(runner, cpufreq_root, min_freq, max_freq)
+
+
+def write_sysfs_value(runner: CommandRunner, path: Path, value: int) -> bool:
+    if getattr(runner, "dry_run", False):
+        logging.info("dry-run: write %s %s", path, value)
+        return True
+
+    try:
+        path.write_text(f"{value}\n", encoding="utf-8")
+    except OSError as exc:
+        logging.error("failed to write %s=%s: %s", path, value, exc)
+        return False
+    return True
+
+
+def write_policy_limits(
+    runner: CommandRunner,
+    policy: Path,
+    desired_min: Optional[int],
+    desired_max: Optional[int],
+) -> bool:
+    limits = CpuLimits(read_int(policy / "cpuinfo_min_freq"), read_int(policy / "cpuinfo_max_freq"))
+    min_khz = clamp_frequency_khz(desired_min, limits)
+    max_khz = clamp_frequency_khz(desired_max, limits)
+    min_khz, max_khz = normalize_frequency_pair(min_khz, max_khz)
+    current_min = read_int(policy / "scaling_min_freq")
+    max_written = False
+    ok = True
+
+    if max_khz is not None and not (
+        min_khz is not None and current_min is not None and max_khz < current_min
+    ):
+        ok = write_sysfs_value(runner, policy / "scaling_max_freq", max_khz) and ok
+        max_written = True
+
+    if min_khz is not None:
+        ok = write_sysfs_value(runner, policy / "scaling_min_freq", min_khz) and ok
+
+    if max_khz is not None and not max_written:
+        ok = write_sysfs_value(runner, policy / "scaling_max_freq", max_khz) and ok
+
+    return ok
+
+
+def write_sysfs_limits(
+    runner: CommandRunner,
+    cpufreq_root: Optional[Path],
+    min_freq: Optional[str],
+    max_freq: Optional[str],
+) -> bool:
+    if cpufreq_root is None:
+        logging.error("cannot use sysfs frequency fallback without cpufreq root")
+        return False
+
+    root_limits = read_cpu_limits(cpufreq_root)
+    desired_min = parse_frequency_khz(min_freq, root_limits, "auto-min") if min_freq else None
+    desired_max = parse_frequency_khz(max_freq, root_limits, "auto-max") if max_freq else None
+
+    try:
+        policies = sorted(path for path in cpufreq_root.glob("policy*") if path.is_dir())
+    except OSError as exc:
+        logging.error("cannot list cpufreq policies under %s: %s", cpufreq_root, exc)
+        return False
+
+    if not policies:
+        logging.error("no cpufreq policies found under %s", cpufreq_root)
+        return False
+
+    ok = True
+    for policy in policies:
+        ok = write_policy_limits(runner, policy, desired_min, desired_max) and ok
+    return ok
+
+
+def resolve_battery_start_limits(
+    config: Config,
+    cpufreq_root: Optional[Path],
+) -> tuple[str, str]:
+    min_freq = config.battery_idle_min_freq if config.battery_adaptive else config.battery_min_freq
+    max_freq = config.battery_max_freq
+
+    if cpufreq_root is None:
+        return min_freq, max_freq
+
+    limits = read_cpu_limits(cpufreq_root)
+    min_khz = resolve_frequency_khz(min_freq, limits, "auto-min")
+    max_khz = resolve_frequency_khz(max_freq, limits, "auto-max")
+    min_khz, max_khz = normalize_frequency_pair(min_khz, max_khz)
+
+    return (
+        format_khz(min_khz) if min_khz is not None else min_freq,
+        format_khz(max_khz) if max_khz is not None else max_freq,
+    )
+
+
+def apply_battery_profile(
+    config: Config,
+    runner: CommandRunner,
+    cpufreq_root: Optional[Path] = None,
+) -> bool:
+    logging.info("applying battery profile")
+    ok = True
+    min_freq, max_freq = resolve_battery_start_limits(config, cpufreq_root)
+
+    gnome_ok = run_powerprofilesctl(config, runner, config.gnome_battery_profile)
+    ok = gnome_ok and ok
+    if gnome_ok and config.enable_gnome and config.gnome_settle_seconds > 0:
+        logging.info("waiting %.2fs after GNOME profile switch", config.gnome_settle_seconds)
+        time.sleep(config.gnome_settle_seconds)
+    ok = run_cpupower_governor(config, runner, config.battery_governor) and ok
+    ok = run_cpupower_limits(config, runner, min_freq, max_freq, cpufreq_root) and ok
+
+    return ok
+
+
+def reset_adaptive_state(state: AdaptiveBatteryState, config: Config, cpufreq_root: Path) -> None:
+    limits = read_cpu_limits(cpufreq_root)
+    min_freq = config.battery_idle_min_freq if config.battery_adaptive else config.battery_min_freq
+    state.previous_cpu = None
+    current_min = resolve_frequency_khz(min_freq, limits, "auto-min")
+    current_max = resolve_frequency_khz(config.battery_max_freq, limits, "auto-max")
+    state.current_min_khz, state.current_max_khz = normalize_frequency_pair(current_min, current_max)
+    state.high_samples = 0
+    state.low_samples = 0
+    state.last_limit_change = 0.0
+
+
+def choose_adaptive_battery_limits(
+    load_percent: float,
+    state: AdaptiveBatteryState,
+    config: Config,
+    limits: CpuLimits,
+    now: float,
+) -> tuple[Optional[int], Optional[int], str]:
+    idle_min = resolve_frequency_khz(config.battery_idle_min_freq, limits, "auto-min")
+    base_min = resolve_frequency_khz(config.battery_min_freq, limits, "auto-min")
+    base_max = resolve_frequency_khz(config.battery_max_freq, limits, "auto-max")
+    base_min, base_max = normalize_frequency_pair(base_min, base_max)
+    boost_max = resolve_adaptive_limit_khz(config.battery_boost_max_freq, limits, "auto-max")
+    boost_step = parse_frequency_khz(config.battery_boost_step_freq, limits, "auto-max")
+
+    if base_max is None or boost_step is None:
+        return None, None, "adaptive config has no base max or boost step"
+
+    if boost_max is None:
+        boost_max = base_max
+    boost_max = max(boost_max, base_max)
+
+    current_max = state.current_max_khz or base_max
+    target_max = current_max
+    reason = "steady"
+
+    if load_percent >= config.battery_boost_up_load:
+        state.high_samples += 1
+        state.low_samples = 0
+    elif load_percent <= config.battery_boost_down_load:
+        state.low_samples += 1
+        state.high_samples = 0
+    else:
+        state.high_samples = 0
+        state.low_samples = 0
+
+    if state.high_samples >= config.battery_boost_up_samples and current_max < boost_max:
+        target_max = min(current_max + boost_step, boost_max)
+        state.high_samples = 0
+        state.last_limit_change = now
+        reason = f"boost for sustained load {load_percent:.1f}%"
+    elif (
+        state.low_samples >= config.battery_boost_down_samples
+        and current_max > base_max
+        and now - state.last_limit_change >= config.battery_boost_down_hold_seconds
+    ):
+        target_max = max(current_max - boost_step, base_max)
+        state.low_samples = 0
+        state.last_limit_change = now
+        reason = f"lower boost after load {load_percent:.1f}%"
+
+    target_min = base_min
+    if target_max <= base_max and load_percent <= config.battery_idle_load:
+        target_min = idle_min
+        reason = f"idle floor for load {load_percent:.1f}%"
+
+    return target_min, target_max, reason
+
+
+def update_battery_adaptive(
+    config: Config,
+    runner: CommandRunner,
+    cpufreq_root: Path,
+    proc_stat_path: Path,
+    state: AdaptiveBatteryState,
+    now: Optional[float] = None,
+) -> bool:
+    if not config.battery_adaptive or not config.enable_cpupower:
+        return True
+
+    sample = read_cpu_sample(proc_stat_path)
+    if sample is None:
+        logging.warning("cannot read CPU load from %s", proc_stat_path)
+        return False
+
+    if state.previous_cpu is None:
+        state.previous_cpu = sample
+        return True
+
+    load = cpu_load_percent(state.previous_cpu, sample)
+    state.previous_cpu = sample
+    if load is None:
+        return True
+
+    limits = read_cpu_limits(cpufreq_root)
+    target_min, target_max, reason = choose_adaptive_battery_limits(
+        load,
+        state,
+        config,
+        limits,
+        time.monotonic() if now is None else now,
+    )
+    if target_min is None or target_max is None:
+        logging.warning("adaptive battery update skipped: %s", reason)
+        return False
+
+    if target_min == state.current_min_khz and target_max == state.current_max_khz:
+        logging.debug("adaptive battery limits unchanged: load %.1f%%", load)
+        return True
+
+    ok = run_cpupower_limits(
+        config,
+        runner,
+        format_khz(target_min),
+        format_khz(target_max),
+        cpufreq_root,
+    )
+    if ok:
+        logging.info(
+            "adaptive battery limits: min=%s max=%s (%s)",
+            format_khz(target_min),
+            format_khz(target_max),
+            reason,
+        )
+        state.current_min_khz = target_min
+        state.current_max_khz = target_max
+    return ok
+
+
+def apply_ac_profile(config: Config, runner: CommandRunner, cpufreq_root: Path) -> bool:
+    logging.info("applying AC profile")
+    limits = read_cpu_limits(cpufreq_root)
+    min_freq = resolve_frequency(config.ac_min_freq, limits, "auto-min")
+    max_freq = resolve_frequency(config.ac_max_freq, limits, "auto-max")
+    ok = True
+
+    ok = run_cpupower_limits(config, runner, min_freq, max_freq, cpufreq_root) and ok
+    ok = run_cpupower_governor(config, runner, config.ac_governor) and ok
+    ok = run_powerprofilesctl(config, runner, config.gnome_ac_profile) and ok
+
+    return ok
+
+
+def apply_for_power_state(
+    ac_online: bool,
+    config: Config,
+    runner: CommandRunner,
+    cpufreq_root: Path,
+) -> bool:
+    if ac_online:
+        return apply_ac_profile(config, runner, cpufreq_root)
+    return apply_battery_profile(config, runner, cpufreq_root)
+
+
+def run_daemon(
+    config: Config,
+    runner: CommandRunner,
+    power_supply_root: Path,
+    cpufreq_root: Path,
+    proc_stat_path: Path,
+    stop_event: threading.Event,
+) -> int:
+    last_state: Optional[bool] = None
+    adaptive_state = AdaptiveBatteryState()
+
+    while not stop_event.is_set():
+        state = detect_ac_online(power_supply_root)
+        if state is None:
+            logging.warning("power source is unknown; will retry")
+        elif state != last_state:
+            label = "AC" if state else "battery"
+            logging.info("power source changed to %s", label)
+            apply_for_power_state(state, config, runner, cpufreq_root)
+            reset_adaptive_state(adaptive_state, config, cpufreq_root)
+            last_state = state
+        elif state is False:
+            update_battery_adaptive(config, runner, cpufreq_root, proc_stat_path, adaptive_state)
+
+        stop_event.wait(config.poll_interval_seconds)
+
+    logging.info("daemon stopped")
+    return 0
+
+
+def configure_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Switch GNOME and cpupower profiles by charger state.")
+    parser.add_argument("--config", default="/etc/performy.conf", help="config file path")
+    parser.add_argument(
+        "--power-supply-root",
+        default="/sys/class/power_supply",
+        help="power_supply sysfs root",
+    )
+    parser.add_argument(
+        "--cpufreq-root",
+        default="/sys/devices/system/cpu/cpufreq",
+        help="cpufreq sysfs root",
+    )
+    parser.add_argument("--proc-stat", default="/proc/stat", help="proc stat path for CPU load")
+    parser.add_argument("--once", action="store_true", help="apply current state once and exit")
+    parser.add_argument("--dry-run", action="store_true", help="log commands without running them")
+    parser.add_argument("-v", "--verbose", action="store_true", help="enable debug logging")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    configure_logging(args.verbose)
+
+    try:
+        config = load_config(Path(args.config))
+    except (OSError, ValueError) as exc:
+        logging.error("invalid config: %s", exc)
+        return 2
+
+    runner = CommandRunner(dry_run=args.dry_run)
+    power_supply_root = Path(args.power_supply_root)
+    cpufreq_root = Path(args.cpufreq_root)
+    proc_stat_path = Path(args.proc_stat)
+
+    state = detect_ac_online(power_supply_root)
+    if args.once:
+        if state is None:
+            logging.error("power source is unknown")
+            return 1
+        return 0 if apply_for_power_state(state, config, runner, cpufreq_root) else 1
+
+    stop_event = threading.Event()
+
+    def stop(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    return run_daemon(config, runner, power_supply_root, cpufreq_root, proc_stat_path, stop_event)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

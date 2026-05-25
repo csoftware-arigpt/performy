@@ -1,0 +1,53 @@
+# performy-daemon configuration.
+# Install as /etc/performy.conf and adjust unsupported frequencies if cpupower rejects them.
+
+POLL_INTERVAL_SECONDS=5
+
+# Battery mode: first GNOME power-saver, then cpupower powersave governor.
+# Adaptive mode lets the CPU fall as low as hardware allows while idle
+# (300 MHz requested by default, clamped to cpuinfo_min_freq when lower),
+# keeps the normal cap at 650-700 MHz, and raises only the upper cap under
+# sustained per-core load.
+GNOME_BATTERY_PROFILE=power-saver
+BATTERY_GOVERNOR=powersave
+BATTERY_MIN_FREQ=650MHz
+BATTERY_MAX_FREQ=700MHz
+BATTERY_IDLE_MIN_FREQ=300MHz
+BATTERY_ADAPTIVE=true
+
+# Boost cap can be "average" (midpoint between cpuinfo_min_freq and
+# cpuinfo_max_freq), an absolute frequency (for example 1600MHz), or a
+# percentage of cpuinfo_max_freq. "average" gives usable burst performance
+# without jumping to full battery-draining turbo range.
+BATTERY_BOOST_MAX_FREQ=average
+BATTERY_BOOST_STEP_FREQ=average
+BATTERY_BOOST_UP_LOAD=60
+BATTERY_BOOST_DOWN_LOAD=35
+BATTERY_IDLE_LOAD=15
+BATTERY_BOOST_UP_SAMPLES=1
+BATTERY_BOOST_DOWN_SAMPLES=3
+BATTERY_BOOST_DOWN_HOLD_SECONDS=20
+
+# AC mode: restore CPU limits, set performance governor, then GNOME performance.
+# auto-min/auto-max are read from /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_*_freq.
+AC_MIN_FREQ=auto-min
+AC_MAX_FREQ=auto-max
+AC_GOVERNOR=performance
+GNOME_AC_PROFILE=performance
+
+CPUPOWER=cpupower
+POWERPROFILESCTL=powerprofilesctl
+CPU_LIST=all
+
+# auto: try cpupower -d/-u first, then fall back to sysfs if the driver rejects it.
+# sysfs: write /sys/devices/system/cpu/cpufreq/policy*/scaling_*_freq directly.
+# Keep sysfs on systems where cpupower prints "Trying to set an invalid policy?".
+FREQUENCY_LIMIT_BACKEND=sysfs
+
+# Some systems only release low CPU frequencies after GNOME/power-profiles-daemon
+# finishes switching profile. Keep this above zero if frequency does not drop
+# reliably without GNOME switching first.
+GNOME_SETTLE_SECONDS=1.0
+
+ENABLE_CPUPOWER=true
+ENABLE_GNOME=true
