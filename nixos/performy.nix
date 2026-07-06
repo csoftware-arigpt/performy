@@ -21,7 +21,6 @@ in
   systemd.services.performy = {
     description = "Performy power-source performance daemon";
     wantedBy = [ "multi-user.target" ];
-    after = [ "power-profiles-daemon.service" ];
     wants = [ "power-profiles-daemon.service" ];
 
     path = [

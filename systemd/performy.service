@@ -1,7 +1,6 @@
 [Unit]
 Description=Performy power-source performance daemon
 Documentation=man:cpupower(1)
-After=multi-user.target power-profiles-daemon.service
 Wants=power-profiles-daemon.service
 
 [Service]
