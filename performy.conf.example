@@ -28,9 +28,11 @@ BATTERY_BOOST_UP_SAMPLES=1
 BATTERY_BOOST_DOWN_SAMPLES=3
 BATTERY_BOOST_DOWN_HOLD_SECONDS=20
 
-# AC mode: restore CPU limits, set performance governor, then GNOME performance.
-# auto-min/auto-max are read from /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_*_freq.
-AC_MIN_FREQ=auto-min
+# AC mode: switch GNOME to performance first, then lock the CPU policy to
+# the hardware maximum. Keeping min=max prevents software downclocking on AC;
+# hardware thermal and electrical protection can still throttle the CPU.
+# auto-max is read from /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq.
+AC_MIN_FREQ=auto-max
 AC_MAX_FREQ=auto-max
 AC_GOVERNOR=performance
 GNOME_AC_PROFILE=performance
@@ -44,9 +46,9 @@ CPU_LIST=all
 # Keep sysfs on systems where cpupower prints "Trying to set an invalid policy?".
 FREQUENCY_LIMIT_BACKEND=sysfs
 
-# Some systems only release low CPU frequencies after GNOME/power-profiles-daemon
-# finishes switching profile. Keep this above zero if frequency does not drop
-# reliably without GNOME switching first.
+# Let GNOME/power-profiles-daemon finish switching profiles before performy
+# applies the final CPU limits. This prevents asynchronous profile updates from
+# overwriting either the battery caps or the full-speed AC lock.
 GNOME_SETTLE_SECONDS=1.0
 
 ENABLE_CPUPOWER=true

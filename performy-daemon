@@ -67,7 +67,7 @@ class Config:
     battery_boost_down_samples: int = 3
     battery_boost_down_hold_seconds: float = 20.0
     battery_governor: str = "powersave"
-    ac_min_freq: str = "auto-min"
+    ac_min_freq: str = "auto-max"
     ac_max_freq: str = "auto-max"
     ac_governor: str = "performance"
     gnome_battery_profile: str = "power-saver"
@@ -768,9 +768,13 @@ def apply_ac_profile(config: Config, runner: CommandRunner, cpufreq_root: Path) 
     max_freq = resolve_frequency(config.ac_max_freq, limits, "auto-max")
     ok = True
 
+    gnome_ok = run_powerprofilesctl(config, runner, config.gnome_ac_profile)
+    ok = gnome_ok and ok
+    if gnome_ok and config.enable_gnome and config.gnome_settle_seconds > 0:
+        logging.info("waiting %.2fs after GNOME profile switch", config.gnome_settle_seconds)
+        time.sleep(config.gnome_settle_seconds)
     ok = run_cpupower_limits(config, runner, min_freq, max_freq, cpufreq_root) and ok
     ok = run_cpupower_governor(config, runner, config.ac_governor) and ok
-    ok = run_powerprofilesctl(config, runner, config.gnome_ac_profile) and ok
 
     return ok
 

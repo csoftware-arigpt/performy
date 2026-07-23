@@ -267,7 +267,7 @@ class PerformyDaemonTests(unittest.TestCase):
             self.assertEqual((policy / "scaling_min_freq").read_text(encoding="utf-8"), "410959\n")
             self.assertEqual((policy / "scaling_max_freq").read_text(encoding="utf-8"), "700000\n")
 
-    def test_ac_profile_restores_limits_before_performance_profile(self):
+    def test_ac_profile_locks_minimum_to_hardware_max_after_performance_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             cpufreq = Path(tmp)
             write(cpufreq / "policy0" / "cpuinfo_min_freq", "400000\n")
@@ -280,18 +280,18 @@ class PerformyDaemonTests(unittest.TestCase):
             self.assertEqual(
                 runner.commands,
                 [
+                    ["powerprofilesctl", "set", "performance"],
                     [
                         "cpupower",
                         "-c",
                         "all",
                         "frequency-set",
                         "-d",
-                        "400000kHz",
+                        "4700000kHz",
                         "-u",
                         "4700000kHz",
                     ],
                     ["cpupower", "-c", "all", "frequency-set", "-g", "performance"],
-                    ["powerprofilesctl", "set", "performance"],
                 ],
             )
 
